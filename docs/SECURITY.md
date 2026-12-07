@@ -15,11 +15,22 @@ AEGIS-V is an experimental research project. No release should be described as s
 9. Treat host compromise as outside the protection offered by an in-process VM model.
 10. Document every security invariant and its tests.
 
+## Implemented controls (prototype)
+
+The following mechanisms exist in the current prototype and are covered by unit tests. Their presence is not a security claim: they have not been audited, fuzzed at scale, or formally verified.
+
+- **Bytecode verifier** (`aegis-isa`): rejects empty programs, undecodable words, non-zero unused instruction fields, and branch targets outside the program, before execution or translation.
+- **Reference interpreter** (`aegis-runtime`): executes the ISA with explicit traps for division by zero, out-of-bounds program counter, and exhausted step budget. It is the semantic reference any future JIT must match.
+- **Capability-checked memory access**: LOAD64/STORE64 are checked against the executing VM's memory capability (rights and bounds over the full 8-byte range) before any byte is read or written.
+- **Monotonic derivation and cascading revocation** (`aegis-cap`): derived capabilities can only lose rights and bounds, and revoking a capability invalidates all handles derived from it, transitively. Stale handles fail their checks.
+- **Per-VM separation**: each MicroVM owns a separate guest-memory buffer, register set and capability table inside the host process.
+- **JIT boundary** (`aegis-jit`): `compile_amd64` refuses blocks that have not passed the verifier. The AMD64 backend itself remains unimplemented on purpose, per rule 6.
+
 ## JIT-specific requirements (future)
 
 - W^X policy for generated code.
 - No writable alias to executable pages unless the design and threat model explicitly justify it.
-- Validate control-flow targets and instruction boundaries.
+- Validate control-flow targets and instruction boundaries. (Static branch-target validation exists in the verifier today; a code generator must additionally preserve it through translation.)
 - Preserve capability checks through optimization.
 - Avoid guest-controlled absolute host addresses.
 - Define cache invalidation and code lifetime rules.
@@ -27,4 +38,4 @@ AEGIS-V is an experimental research project. No release should be described as s
 
 ## Current limitations
 
-The capability table and per-VM memory are prototypes inside one Rust process. They do not establish isolation against memory corruption in the host, malicious kernel modules, DMA, side channels, or a compromised host OS. No cryptographic memory protection or formal proof is provided.
+The capability table, verifier, interpreter and per-VM memory are prototypes inside one Rust process. They do not establish isolation against memory corruption in the host, malicious kernel modules, DMA, side channels, or a compromised host OS. The verifier checks the instruction stream statically; it does not prove termination or the absence of runtime traps. There is no IPC broker, no cryptographic key management, no cryptographic memory protection, no formal proof, and no independent security audit. The AMD64 JIT backend is not implemented, so no guest code is ever translated to native code in the current prototype.

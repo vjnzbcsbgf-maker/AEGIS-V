@@ -8,6 +8,7 @@ description = "Experimental isolated MultiVM runtime for AEGIS-V"
 
 [dependencies]
 aegis-cap = { path = "../aegis-cap" }
+aegis-isa = { path = "../aegis-isa" }
 
 [lints]
 workspace = true
