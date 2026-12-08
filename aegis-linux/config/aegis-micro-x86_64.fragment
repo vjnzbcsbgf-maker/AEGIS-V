@@ -1,0 +1,23 @@
+# AEGIS-LINUX micro x86_64 — QEMU -machine microvm, direct kernel boot, sin KVM (TCG)
+# Se aplica DESPUES de aegis-micro-common.fragment sobre tinyconfig.
+# microvm no tiene PCI ni ACPI: dispositivos virtio-mmio + serie ISA 8250.
+CONFIG_64BIT=y
+CONFIG_X86_64=y
+# CONFIG_ACPI is not set
+# CONFIG_EFI is not set
+# CONFIG_EFI_STUB is not set
+# Compresion del bzImage: zstd (descomprime mucho mas rapido que gzip/xz).
+# Alternativa a medir A/B: CONFIG_KERNEL_LZ4=y. Nunca xz en ruta de arranque.
+CONFIG_KERNEL_ZSTD=y
+# CONFIG_KERNEL_GZIP is not set
+# CONFIG_KERNEL_XZ is not set
+# CONFIG_KERNEL_LZ4 is not set
+# CONFIG_KERNEL_LZO is not set
+# CONFIG_KERNEL_BZIP2 is not set
+# CONFIG_KERNEL_LZMA is not set
+# Sin mitigaciones compiladas extra ni microcode en el perfil de piso:
+# la decision mitigations=off va en cmdline y SOLO en VM desechable (doc §6).
+# CONFIG_MICROCODE is not set
+# CONFIG_X86_MCE_INTEL is not set
+# CONFIG_EDAC is not set
+# Depuracion (solo perfil debug, descomentar): CONFIG_EARLY_PRINTK=y

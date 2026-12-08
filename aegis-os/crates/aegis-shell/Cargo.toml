@@ -1,0 +1,20 @@
+[package]
+name = "aegis-shell"
+version = "0.1.0"
+edition = "2021"
+description = "Shell principal minima de AEGIS-OS: Rust sin dependencias, pensada para consola serie y musl estatico"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "aegis-shell"
+path = "src/main.rs"
+
+# Sin [dependencies]: solo std (+ signal/sync/isatty de libc via extern "C",
+# que en musl estatico forman parte del propio binario).
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,136 @@
+# AEGIS-LINUX micro — fragmento COMUN (x86_64 microvm / aarch64 virt)
+# Uso: partir de tinyconfig (NO de la config Alpine virt: ver doc 01 §3),
+#   make tinyconfig
+#   scripts/kconfig/merge_config.sh -m .config aegis-micro-common.fragment aegis-<arch>.fragment
+#   make olddefconfig
+# Auditoria obligatoria tras olddefconfig: grep -c '=m$' .config debe dar 0
+# y todo simbolo de este fragmento debe sobrevivir (Kconfig puede reactivar
+# por select/depends; si algo cambia, manda el .config resultante, no esto).
+# Perfil: 1 vCPU, root = initramfs, consola serie, virtio-mmio, sin modulos.
+# NO es config de produccion: ver riesgos en docs/research/01-kernel-config.md
+
+# --- nucleo: sin modulos, 1 CPU, sin preempcion dinamica ---
+# CONFIG_MODULES is not set
+# CONFIG_SMP is not set
+CONFIG_PREEMPT_NONE=y
+# CONFIG_PREEMPT_DYNAMIC is not set
+CONFIG_HZ_100=y
+CONFIG_NO_HZ_IDLE=y
+CONFIG_CC_OPTIMIZE_FOR_SIZE=y
+# CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE is not set
+CONFIG_LOCALVERSION="-aegis-micro"
+
+# --- initramfs como root final; un solo descompresor ---
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_ZSTD=y
+# CONFIG_RD_GZIP is not set
+# CONFIG_RD_BZIP2 is not set
+# CONFIG_RD_LZMA is not set
+# CONFIG_RD_XZ is not set
+# CONFIG_RD_LZO is not set
+# CONFIG_RD_LZ4 is not set
+CONFIG_INITRAMFS_SOURCE=""
+
+# --- fs minimos que usa el init Rust de AEGIS-OS ---
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_BINFMT_ELF=y
+CONFIG_BINFMT_SCRIPT=y
+# CONFIG_EXT4_FS is not set
+# CONFIG_VFAT_FS is not set
+# CONFIG_SQUASHFS is not set
+# CONFIG_OVERLAY_FS is not set
+# CONFIG_FUSE_FS is not set
+# CONFIG_NFS_FS is not set
+# CONFIG_SWAP is not set
+
+# --- consola serie + virtio-mmio (sin PCI en este perfil) ---
+CONFIG_TTY=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_VIRTIO_NET=y
+CONFIG_VIRTIO_CONSOLE=y
+# CONFIG_VIRTIO_PCI is not set
+# CONFIG_VIRTIO_GPU is not set
+# CONFIG_VIRTIO_INPUT is not set
+# CONFIG_VIRTIO_BALLOON is not set
+# CONFIG_PCI is not set
+# CONFIG_VT is not set
+# CONFIG_DRM is not set
+# CONFIG_FB is not set
+# CONFIG_INPUT is not set
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_SOUND is not set
+# CONFIG_MEDIA_SUPPORT is not set
+# CONFIG_BT is not set
+# CONFIG_WLAN is not set
+# CONFIG_MMC is not set
+# CONFIG_MTD is not set
+# CONFIG_SCSI is not set
+# CONFIG_ATA is not set
+# CONFIG_BLK_DEV_NVME is not set
+# CONFIG_I2C is not set
+# CONFIG_SPI is not set
+# CONFIG_GPIO is not set
+
+# --- red minima: loopback + virtio-net + AF_UNIX, IPv4 ---
+CONFIG_NET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_INET=y
+# CONFIG_IPV6 is not set
+# CONFIG_NETFILTER is not set
+# CONFIG_BRIDGE is not set
+# CONFIG_VLAN_8021Q is not set
+# CONFIG_WIREGUARD is not set
+# CONFIG_TUN is not set
+# CONFIG_XFRM is not set
+# CONFIG_CAN is not set
+# CONFIG_NFC is not set
+# CONFIG_RFKILL is not set
+
+# --- bloque minimo (virtio-blk crudo; sin RAID/dm/scsi) ---
+CONFIG_BLOCK=y
+# CONFIG_MD is not set
+# CONFIG_BLK_DEV_DM is not set
+# CONFIG_MQ_IOSCHED_DEADLINE is not set
+# CONFIG_IOSCHED_BFQ is not set
+
+# --- fuera: energia, hotplug, crash, debug/tracing ---
+# CONFIG_PM is not set
+# CONFIG_SUSPEND is not set
+# CONFIG_HIBERNATION is not set
+# CONFIG_CPU_FREQ is not set
+# CONFIG_CPU_IDLE is not set
+# CONFIG_THERMAL is not set
+# CONFIG_MEMORY_HOTPLUG is not set
+# CONFIG_KEXEC is not set
+# CONFIG_CRASH_DUMP is not set
+# CONFIG_NUMA is not set
+# CONFIG_DEBUG_INFO is not set
+# CONFIG_DEBUG_FS is not set
+# CONFIG_FTRACE is not set
+# CONFIG_KPROBES is not set
+# CONFIG_PERF_EVENTS is not set
+# CONFIG_KFENCE is not set
+# CONFIG_IKCONFIG is not set
+# CONFIG_KALLSYMS_ALL is not set
+# CONFIG_AUDIT is not set
+# CONFIG_BPF_SYSCALL is not set
+# CONFIG_IO_URING is not set
+
+# --- aislamiento: fuera en micro (sin contenedores); seccomp se queda ---
+# CONFIG_CGROUPS is not set
+# CONFIG_NAMESPACES is not set
+# CONFIG_USER_NS is not set
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+CONFIG_STACKPROTECTOR_STRONG=y
+# CONFIG_INIT_ON_ALLOC_DEFAULT_ON is not set
+# CONFIG_INIT_ON_FREE_DEFAULT_ON is not set

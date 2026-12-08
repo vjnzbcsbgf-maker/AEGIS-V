@@ -1,0 +1,285 @@
+; AEGIS-V guest shell -- runs entirely inside the VM as AEGIS-V bytecode.
+;
+; Boot path is minimal: one puts for the banner, one puts for the prompt,
+; then getc. No stack, no init routines; leaf routines return via r31.
+;
+; Assembler contract assumed (SPEC.md): `li rd, label` loads the byte
+; address of the label in guest memory, .asciz emits its bytes (plus NUL)
+; into guest memory, and "\n" / "#" inside a quoted string are literal
+; string content, not a comment.
+;
+; Registers: r10 syscall result, r11/r12 syscall args, r13-r19 scratch,
+; r20 line buffer ptr, r21 line length, r22 swallow-LF-after-CR flag,
+; r31 return address. Line buffer is fixed at 0x2000 (max 127 chars),
+; digit scratch for print_u64 ends at 0x20a0.
+
+_start:
+    li r11, banner
+    addi r12, r0, 21
+    ecall 5
+    addi r22, r0, 0
+
+main_loop:
+    li r11, prompt
+    addi r12, r0, 7
+    ecall 5
+    li r20, 8192
+    addi r21, r0, 0
+
+read_loop:
+    ecall 2
+    addi r13, r10, 1
+    jz r13, read_loop
+    addi r13, r10, -10
+    jnz r13, not_lf
+    jz r22, handle_newline
+    addi r22, r0, 0
+    j read_loop
+not_lf:
+    addi r22, r0, 0
+    addi r13, r10, -13
+    jz r13, handle_cr
+    addi r13, r10, -4
+    jz r13, handle_eot
+    addi r13, r10, -3
+    jz r13, handle_ctrlc
+    addi r13, r10, -8
+    jz r13, handle_bs
+    addi r13, r10, -127
+    jz r13, handle_bs
+    addi r13, r10, -9
+    jnz r13, check_printable
+    addi r10, r0, 32
+    j store_char
+check_printable:
+    addi r14, r0, 32
+    slt r13, r10, r14
+    jnz r13, read_loop
+    addi r14, r0, 127
+    slt r13, r10, r14
+    jz r13, read_loop
+store_char:
+    addi r13, r0, 127
+    slt r13, r21, r13
+    jz r13, read_loop
+    add r13, r20, r21
+    store8 r10, 0(r13)
+    addi r21, r21, 1
+    mv r11, r10
+    ecall 1
+    j read_loop
+
+handle_cr:
+    addi r22, r0, 1
+    j handle_newline
+handle_newline:
+    addi r11, r0, 10
+    ecall 1
+    j dispatch
+handle_eot:
+    jnz r21, read_loop
+    j do_exit
+handle_ctrlc:
+    addi r11, r0, 94
+    ecall 1
+    addi r11, r0, 67
+    ecall 1
+    addi r11, r0, 10
+    ecall 1
+    j main_loop
+handle_bs:
+    jz r21, read_loop
+    addi r21, r21, -1
+    addi r11, r0, 8
+    ecall 1
+    addi r11, r0, 32
+    ecall 1
+    addi r11, r0, 8
+    ecall 1
+    j read_loop
+
+dispatch:
+trim_loop:
+    jz r21, trim_done
+    add r13, r20, r21
+    load8 r14, -1(r13)
+    addi r14, r14, -32
+    jnz r14, trim_done
+    addi r21, r21, -1
+    j trim_loop
+trim_done:
+skip_loop:
+    jz r21, skip_done
+    load8 r14, 0(r20)
+    addi r14, r14, -32
+    jnz r14, skip_done
+    addi r20, r20, 1
+    addi r21, r21, -1
+    j skip_loop
+skip_done:
+    add r13, r20, r21
+    store8 r0, 0(r13)
+    jz r21, main_loop
+    li r14, cmd_help
+    jal r31, strcmp
+    jnz r10, do_help
+    li r14, cmd_uname
+    jal r31, strcmp
+    jnz r10, do_uname
+    li r14, cmd_uptime
+    jal r31, strcmp
+    jnz r10, do_uptime
+    li r14, cmd_exit
+    jal r31, strcmp
+    jnz r10, do_exit
+    li r14, cmd_echo
+    jal r31, strprefix
+    jz r10, do_unknown
+    add r13, r20, r15
+    load8 r14, 0(r13)
+    jz r14, newline_loop
+    addi r13, r14, -32
+    jnz r13, do_unknown
+    add r16, r20, r15
+    addi r16, r16, 1
+echo_skip:
+    load8 r14, 0(r16)
+    addi r14, r14, -32
+    jnz r14, echo_print
+    addi r16, r16, 1
+    j echo_skip
+echo_print:
+    add r12, r20, r21
+    sub r12, r12, r16
+    mv r11, r16
+    ecall 5
+    j newline_loop
+
+do_help:
+    li r11, help_text
+    addi r12, r0, 136
+    ecall 5
+    j main_loop
+do_uname:
+    li r11, uname_text
+    addi r12, r0, 25
+    ecall 5
+    j main_loop
+do_uptime:
+    ecall 4
+    mv r11, r10
+    jal r31, print_u64
+    li r11, ticks_suffix
+    addi r12, r0, 7
+    ecall 5
+    j main_loop
+do_unknown:
+    li r11, unknown_prefix
+    addi r12, r0, 17
+    ecall 5
+    mv r11, r20
+    mv r12, r21
+    ecall 5
+    j newline_loop
+newline_loop:
+    addi r11, r0, 10
+    ecall 1
+    j main_loop
+do_exit:
+    addi r11, r0, 0
+    ecall 3
+    halt
+
+; strcmp: r14 = candidate .asciz, r20 = line buffer -> r10 = 1 if equal.
+strcmp:
+    mv r15, r20
+    mv r16, r14
+strcmp_loop:
+    load8 r17, 0(r15)
+    load8 r18, 0(r16)
+    sub r19, r17, r18
+    jnz r19, strcmp_no
+    jz r17, strcmp_yes
+    addi r15, r15, 1
+    addi r16, r16, 1
+    j strcmp_loop
+strcmp_yes:
+    addi r10, r0, 1
+    ret
+strcmp_no:
+    addi r10, r0, 0
+    ret
+
+; strprefix: r14 = candidate .asciz, r20 = line buffer
+; -> r10 = 1 if buffer starts with candidate, r15 = candidate length.
+strprefix:
+    mv r16, r20
+    mv r17, r14
+    addi r15, r0, 0
+strprefix_loop:
+    load8 r18, 0(r17)
+    jz r18, strprefix_yes
+    load8 r19, 0(r16)
+    sub r13, r19, r18
+    jnz r13, strprefix_no
+    addi r16, r16, 1
+    addi r17, r17, 1
+    addi r15, r15, 1
+    j strprefix_loop
+strprefix_yes:
+    addi r10, r0, 1
+    ret
+strprefix_no:
+    addi r10, r0, 0
+    ret
+
+; print_u64: r11 = value, printed decimal via puts. Digits are built
+; backwards in scratch ending at 0x20a0.
+print_u64:
+    mv r15, r11
+    li r14, 8352
+    mv r16, r14
+    addi r17, r0, 10
+    jnz r15, print_u64_loop
+    addi r16, r16, -1
+    addi r18, r0, 48
+    store8 r18, 0(r16)
+    j print_u64_out
+print_u64_loop:
+    jz r15, print_u64_out
+    divu r18, r15, r17
+    mul r19, r18, r17
+    sub r19, r15, r19
+    addi r19, r19, 48
+    addi r16, r16, -1
+    store8 r19, 0(r16)
+    mv r15, r18
+    j print_u64_loop
+print_u64_out:
+    mv r11, r16
+    sub r12, r14, r16
+    ecall 5
+    ret
+
+banner:
+    .asciz "AEGIS-V shell (help)\n"
+prompt:
+    .asciz "aegis# "
+help_text:
+    .asciz "help          show this help\necho <text>   print text\nuname         system info\nuptime        ticks since boot\nexit          quit shell\n"
+uname_text:
+    .asciz "AEGIS-QEMU AEGIS-V 0.1.0\n"
+unknown_prefix:
+    .asciz "unknown command: "
+ticks_suffix:
+    .asciz " ticks\n"
+cmd_help:
+    .asciz "help"
+cmd_uname:
+    .asciz "uname"
+cmd_uptime:
+    .asciz "uptime"
+cmd_exit:
+    .asciz "exit"
+cmd_echo:
+    .asciz "echo"

@@ -1,0 +1,21 @@
+# AEGIS-LINUX micro aarch64 — QEMU -machine virt (TCG) / base para Uno Q
+# Se aplica DESPUES de aegis-micro-common.fragment sobre tinyconfig.
+# OJO Uno Q real: este fragmento NO incluye drivers del SoC de la placa
+# (reloj/pinctrl/reguladores/almacenamiento propios); para hardware real
+# hay que anadir el DTB y drivers de la placa, o arrancar como guest virt.
+# En aarch64 el Image suele ir sin comprimir (o EFI zboot): no hay
+# CONFIG_KERNEL_ZSTD equivalente al bzImage x86; el tamano manda tal cual.
+CONFIG_ARM64=y
+CONFIG_ARM64_4K_PAGES=y
+CONFIG_OF=y
+# CONFIG_ACPI is not set
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+# GIC + PSCI son imprescindibles en machine virt; tinyconfig puede
+# dejarlos fuera, por eso van explicitos aqui.
+CONFIG_ARM_GIC_V3=y
+CONFIG_ARM_PSCI_FW=y
+# CONFIG_EFI is not set
+# CONFIG_EFI_STUB is not set
+# CONFIG_ARM64_PTR_AUTH / BTI: se quedan como los deje tinyconfig/olddefconfig;
+# desactivarlos ahorra poco y pierde mitigaciones en hardware que los tenga.

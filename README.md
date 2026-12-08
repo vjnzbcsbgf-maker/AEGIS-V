@@ -1,88 +1,153 @@
 # AEGIS-V
 
-**AEGIS-V64** is an experimental 64-bit virtual instruction-set architecture and MultiVM runtime written in Rust. Its design centers on capability-mediated resource access, isolated VM address spaces, and a future AMD64 JIT backend.
+**AEGIS** es un ecosistema experimental de virtualización y sistemas
+mínimos, construido alrededor de **AEGIS-V64**: una arquitectura virtual
+de 64 bits con runtime MultiVM en Rust, acceso a recursos mediado por
+capabilities y espacios de memoria aislados por VM.
 
-> **Security status:** research prototype. This repository is not a hardened hypervisor, does not provide a hardware security boundary, and must not be used to protect sensitive workloads. Capability checks in this prototype are software mechanisms within one host process. The reference interpreter and bytecode verifier are implemented; the JIT backend is not.
+> **Estado de seguridad:** prototipo de investigación. No es un
+> hipervisor endurecido, no ofrece una frontera de seguridad de
+> hardware y no debe usarse para proteger cargas sensibles. Los checks
+> de capabilities son mecanismos de software dentro de un proceso host.
 
-## Project goals
-
-- Define a compact, documented 32-bit instruction encoding for a 64-bit virtual machine.
-- Keep the ISA independent of the physical host architecture.
-- Make resource authority explicit through unforgeable API-level capability handles.
-- Give each MicroVM a separately owned guest-memory buffer and execution context.
-- Add a verified translation pipeline before introducing native-code generation.
-- Test isolation and capability invariants continuously.
-
-## Current status
-
-| Component | Status |
-|---|---|
-| ISA word, encoder and decoder | Implemented (draft 0.1 encoding) |
-| Bytecode verifier | Implemented: rejects empty programs, unknown opcodes, non-zero unused fields and out-of-bounds branch targets |
-| Reference interpreter | Implemented in `aegis-runtime`: step/run execution with traps |
-| Capability table | Implemented safe-Rust prototype, including cascading revocation of derived handles |
-| Per-VM memory/context | Implemented: separate guest-memory buffer and registers per MicroVM; LOAD64/STORE64 are checked against the VM's memory capability |
-| JIT pipeline boundary | Implemented in `aegis-jit`: compilation requires a verified block |
-| JIT AMD64 backend | Not implemented (deliberately; see `docs/SECURITY.md`) |
-| IPC broker | Not implemented |
-| Cryptographic key management | Not implemented |
-| Formal verification / security audit | Not started |
-
-"Implemented" above means present in this prototype and covered by unit tests. It does not mean hardened, audited, or suitable for protecting sensitive workloads.
-
-## Repository layout
+## Nueva estructura del repositorio
 
 ```text
-crates/
-  aegis-isa/       ISA word format, decoder and bytecode verifier
-  aegis-cap/       Capability table with monotonic derivation and cascading revocation
-  aegis-runtime/   MultiVM lifecycle, guest memory and reference interpreter
-  aegis-jit/       JIT pipeline boundary (verification required; backend pending)
-docs/
-  ISA.md
-  SECURITY.md
-  THREAT_MODEL.md
+crates/          AEGIS-V64 (núcleo)
+  aegis-isa/       Formato de instrucción, decodificador y verificador
+  aegis-cap/       Tabla de capabilities con revocación en cascada
+  aegis-runtime/   Ciclo de vida MultiVM, memoria guest e intérprete
+  aegis-jit/       Frontera del pipeline JIT (verificación obligatoria)
+docs/            ISA.md, SECURITY.md, THREAT_MODEL.md
+benchmarks/      Resultados consolidados con método y salvedades
+aegis-os/        Sistema mínimo sobre Alpine Linux
+  crates/          aegis-init (PID 1), aegis-shell, aegis-utils en Rust
+  scripts/         Build, initramfs, ISO y medición de arranque
+  docs/            Pruebas, Assembly e investigación por rol
+aegis-qemu/      Emulador propio estilo QEMU, sin KVM
+  src/             ISA extendida, intérprete, threaded, JIT x86-64 y
+                   AArch64, UART/timer, snapshot, AegisLang, ensamblador
+  guest/           Shell y mini-OS invitados en bytecode propio
+  examples/        Programas AegisLang (hello, fib, sum) y benchmarks
+  docs/            Arquitectura, lenguaje, resultados, Uno Q, comparación
+aegis-linux/     Raíz Alpine con apk y compatibilidad Linux
+  config/          Fragmentos de configuración de kernel micro
+  compat/          Programa de ejemplo con syscalls Linux
+  scripts/         Plan de rootfs y arranque en QEMU (CPU/RAM dinámicos)
+  docs/research/   Investigación y piso físico medido
+RELEASE_NOTES.md Notas del release v0.2.0
 ```
 
-## Build and test
+Los artefactos binarios (ISO, kernel, initramfs, binarios compilados,
+`target/`, descargas y logs pesados) **no van en git**: se construyen
+con los scripts de cada pieza o se descargan de Alpine oficial.
 
-Requires a stable Rust toolchain (edition 2021).
+## Las piezas
+
+### AEGIS-V (núcleo, raíz del repo)
+
+ISA compacta de 32 bits para una VM de 64 bits, verificador de bytecode
+que rechaza programas vacíos, opcodes desconocidos, campos sin uso no
+cero y saltos fuera de rango; intérprete de referencia; capabilities
+con derivación monótona y revocación en cascada; LOAD64/STORE64
+comprobados contra la capability de memoria de cada VM. El backend JIT
+nativo del núcleo sigue pendiente a propósito (ver `docs/SECURITY.md`);
+el JIT funcional vive en `aegis-qemu/`.
+
+### AEGIS-OS (`aegis-os/`)
+
+Sistema mínimo bare metal sobre Alpine Linux: kernel oficial
+`linux-virt`, PID 1, shell y utilidades en Rust estático musl, Assembly
+directo a syscalls en el prompt y el log del init, BusyBox solo como
+rescate fuera de la ruta de arranque. Initramfs completo de 1,4 MB e
+ISO híbrida BIOS+UEFI construibles con sus scripts.
+
+### AEGIS-QEMU (`aegis-qemu/`)
+
+Emulador propio, sin KVM y sin código de QEMU, para nuestra ISA
+extendida de 23 opcodes: UART y timer virtuales, shell y mini-OS
+invitados corriendo dentro de la VM, lenguaje propio **AegisLang** con
+compilador, ensamblador propio, intérprete threaded y JIT nativo
+x86-64 y AArch64 escritos por nosotros, y snapshot pre-verificado para
+lanzamientos en nanosegundos. 242 tests en verde.
+
+No emula x86 ni corre Linux Alpine: es nuestra máquina mínima, y por
+eso arranca en nanosegundos/microsegundos.
+
+### AEGIS-LINUX (`aegis-linux/`)
+
+Raíz Alpine con `apk` funcional (repos y claves oficiales), init y
+shell en Rust, CPU/RAM dinámicos sin tamaño fijo, fragmentos de
+configuración para un kernel micro propio (aún no recompilado; se usa
+el kernel oficial de Alpine) y capa de compatibilidad de syscalls
+Linux en AEGIS-QEMU, con memoria validada por capabilities. Los
+programas Alpine x86/ARM corren en el sistema Linux, no en la ISA
+AEGIS-V; en AEGIS-QEMU corren programas recompilados a nuestra ISA.
+
+## Benchmarks
+
+Detalle, método y salvedades en
+[`benchmarks/README.md`](benchmarks/README.md).
+
+| Medida | Resultado |
+|---|---:|
+| Lanzamiento MicroVM AEGIS-V, 128 B, VM x86-64 | **341 ns** |
+| Lanzamiento MicroVM AEGIS-V, 128 B, Arduino Uno Q (LTO) | 2.605 ns |
+| Snapshot reset+run en Uno Q | **92–103 ns** |
+| Snapshot clone+run en Uno Q | 413–423 ns |
+| Prompt de shell invitada desde snapshot, Uno Q | ~3,4 µs |
+| JIT propio, loop, VM x86-64 / Uno Q | ~1.850 / ~333 MIPS |
+| Arranque AEGIS-OS a shell, QEMU x86-64 TCG sin KVM | 4,022 s |
+| Arranque AEGIS-OS a shell, QEMU aarch64 TCG | 2,056 s |
+| Arranque frío AEGIS-LINUX a shell, QEMU aarch64 TCG | 2,436 s |
+| Shell Rust en Uno Q real, arranque de proceso | 1,90 ms |
+
+Salvedades: las cifras de snapshot son con imagen pre-verificada (la
+verificación se hace una vez al cargar, declarado); las de QEMU son
+TCG sin KVM en una VM compartida; un kernel Linux frío en menos de
+1.000 ns es físicamente imposible en este hardware y no se afirma.
+
+## Construir y probar
+
+Requiere Rust estable (edition 2021).
 
 ```sh
+# Núcleo AEGIS-V: tests, demo y benchmark de lanzamiento
 cargo test --workspace
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-Run the demo — a verified loop summing 5+4+3+2+1, a STORE64/LOAD64
-round-trip, and a second VM trapping after its memory capability is revoked:
-
-```sh
 cargo run -p aegis-runtime --example demo
+cargo run --release -p aegis-runtime --example launch_bench
+cargo run --profile dist -p aegis-runtime --example launch_bench
+
+# AEGIS-QEMU: emulador, shell invitada, AegisLang y benchmarks
+cd aegis-qemu && cargo test --release
+cargo run --release -- shell
+cargo run --release -- lang examples/fib.lang
+cargo run --release -- bench
+
+# AEGIS-OS y AEGIS-LINUX: ver el README de cada subdirectorio
+# (scripts de build, initramfs/ISO y arranque en QEMU sin KVM)
 ```
 
-## Design constraints
+## Limitaciones
 
-1. Guest instructions never directly name host pointers.
-2. Guest memory is accessed through VM-owned memory abstractions.
-3. Capability derivation may only reduce authority.
-4. Revocation invalidates the revoked handle and every handle derived from it.
-5. JIT output must preserve the semantics of the reference ISA implementation, and only verified blocks may reach a code generator.
-6. No security claim is accepted without a written threat model and reproducible evidence.
+- Prototipo de investigación, sin auditoría de seguridad ni
+  verificación formal.
+- AEGIS-QEMU: 1 CPU guest, sin MMU, interrupciones, disco ni red;
+  shell sin pipes ni redirecciones; el JIT cae a intérprete para ecall.
+- Kernel Linux micro propio aún no recompilado; sin red por defecto en
+  las imágenes Alpine; lo instalado con `apk` en initramfs se pierde
+  al reiniciar sin disco persistente.
+- Sin backend de compilador C para la ISA AEGIS-V todavía.
 
-See [docs/ISA.md](docs/ISA.md), [docs/SECURITY.md](docs/SECURITY.md), and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+## Licencia
 
-## License
+Licenciado bajo cualquiera de estas dos, a tu elección:
 
-Licensed under either of
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
-  <http://www.apache.org/licenses/LICENSE-2.0>)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or
-  <http://opensource.org/licenses/MIT>)
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
-dual licensed as above, without any additional terms or conditions.
+Salvo que digas explícitamente lo contrario, toda contribución que
+envíes intencionalmente para su inclusión, según la licencia Apache-2.0,
+quedará dual-licenciada como arriba, sin términos adicionales. Los
+componentes de Alpine Linux y BusyBox conservan sus licencias
+originales y sus binarios no se incluyen en este repositorio.

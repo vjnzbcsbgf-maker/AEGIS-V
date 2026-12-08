@@ -1,0 +1,1668 @@
+# ============================================================================
+# os.aegis -- mini-OS invitado (guest) para AEGIS-V64 / AEGIS-QEMU
+# ============================================================================
+# Un "kernel" de juguete en ensamblador AEGIS-V: banner de arranque,
+# inicializacion minima, bucle de comandos por UART (ecall), timer y exit.
+# NO es Linux: sin procesos, sin scheduler, sin filesystem, sin red,
+# sin interrupciones (polling de getc) y sin drivers reales; solo usa
+# los ecalls de la SPEC (1=putc, 2=getc, 3=exit, 4=ticks).
+# Ver docs/guest-os.md para el detalle y los limites.
+#
+# Convencion de registros:
+#   r0        siempre 0
+#   r10       retorno de ecall (getc / ticks)
+#   r11, r12  argumentos de ecall (r12 no se usa: no usamos puts)
+#   r13       argumento de print_u64 / indice inicial de print_buffer_from
+#   r14-r19   scratch (las rutinas hoja los pueden pisar)
+#   r20       base del buffer de linea (32768 = 0x8000, fijo)
+#   r21       longitud actual de la linea (0..64)
+#   r22       ticks en el arranque (boot ticks)
+#   r23       comandos ejecutados (lineas no vacias)
+#   r28       flag "ignorar el LF tras un CR" (CRLF = un solo Enter)
+#   r29       RA guardado de execute_command (unico nivel anidado)
+#   r30       libre / reservado
+#   r31       direccion de retorno (jal / ret)
+# Las rutinas hoja (msg_*, print_*) preservan r20-r23, r28 y r29.
+#
+# Mapa de memoria guest que usa este OS (requiere mem >= 33280 bytes,
+# recomendado 64 KiB; el programa vive en offset 0 segun la SPEC):
+#   0x8000..0x803F  buffer de linea (64 bytes, 1 char por byte)
+#   0x8100..0x811F  buffer temporal de digitos de print_u64 (32 bytes)
+#
+# Nota: los saltos lejanos pasan por islas de trampolines (relay_*):
+# el imm9 de salto solo alcanza +-255 instrucciones. Un jal a un relay
+# funciona porque el relay hace `j` y el `ret` vuelve al llamante.
+#
+# Nota: los mensajes se imprimen char a char con putc e addi inmediato,
+# sin .asciz/puts. Motivo: la SPEC no define un pseudo `la` para obtener
+# la direccion de una etiqueta de datos, y los words de datos de un
+# .asciz tendrian que pasar el verificador de bytecode como si fueran
+# instrucciones. Asi todo el programa es codigo verificable.
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# _start: inicializacion + banner + prompt, y entra al bucle de lectura.
+# ---------------------------------------------------------------------------
+_start:
+    li r20, 32768           # buffer de linea en 0x8000
+    addi r21, r0, 0         # len = 0
+    addi r23, r0, 0         # comandos = 0
+    addi r28, r0, 0         # sin CR pendiente
+    ecall 4                 # ticks -> r10
+    mv r22, r10             # boot ticks
+    jal r31, relay_1_msg_banner
+    jal r31, relay_1_print_prompt
+
+# ---------------------------------------------------------------------------
+# read_loop: polling de getc. getc devuelve -1 (u64::MAX) si no hay
+# entrada; en ese caso se reintenta (no hay interrupciones en la SPEC).
+# ---------------------------------------------------------------------------
+read_loop:
+    ecall 2                 # getc -> r10
+    addi r14, r10, 1        # -1 + 1 = 0
+    jz r14, read_loop       # sin entrada: seguir esperando
+    addi r14, r0, 10        # LF
+    xor r14, r10, r14
+    jz r14, got_lf
+    addi r14, r0, 13        # CR
+    xor r14, r10, r14
+    jz r14, got_cr
+    addi r28, r0, 0         # cualquier otra tecla cancela el CRLF
+    addi r14, r0, 8         # backspace
+    xor r14, r10, r14
+    jz r14, do_backspace
+    addi r14, r0, 127       # DEL tambien borra
+    xor r14, r10, r14
+    jz r14, do_backspace
+    addi r14, r0, 3         # Ctrl-C: cancela la linea
+    xor r14, r10, r14
+    jz r14, do_ctrlc
+    addi r14, r0, 4         # Ctrl-D: exit si la linea esta vacia
+    xor r14, r10, r14
+    jz r14, do_ctrld
+    addi r15, r0, 32        # imprimibles: 32..126
+    slt r14, r10, r15       # r14 = (char < 32)
+    jnz r14, read_loop      # control desconocido: ignorar
+    addi r15, r0, 126
+    slt r14, r15, r10       # r14 = (126 < char)
+    jnz r14, read_loop      # fuera de ASCII imprimible: ignorar
+    addi r15, r0, 64        # capacidad del buffer
+    slt r14, r21, r15       # r14 = (len < 64)
+    jz r14, buffer_full
+    add r14, r20, r21       # &buffer[len]
+    store8 r10, 0(r14)      # buffer[len] = char
+    addi r21, r21, 1        # len++
+    mv r11, r10
+    ecall 1                 # eco del char
+    j read_loop
+
+buffer_full:
+    addi r11, r0, 7         # BEL: buffer lleno, char descartado
+    ecall 1
+    j read_loop
+
+do_backspace:
+    jz r21, read_loop       # nada que borrar
+    addi r21, r21, -1       # len--
+    addi r11, r0, 8         # "\b \b": retrocede, borra, retrocede
+    ecall 1
+    addi r11, r0, 32
+    ecall 1
+    addi r11, r0, 8
+    ecall 1
+    j read_loop
+
+do_ctrlc:
+    addi r21, r0, 0         # descarta la linea
+    addi r11, r0, 94        # '^'
+    ecall 1
+    addi r11, r0, 67        # 'C'
+    ecall 1
+    jal r31, relay_2_print_nl
+    jal r31, relay_2_print_prompt
+    j read_loop
+
+do_ctrld:
+    jnz r21, read_loop      # con texto en la linea: ignorar
+    jal r31, relay_2_msg_bye
+    addi r11, r0, 0         # codigo de salida 0
+    ecall 3                 # exit
+    halt                    # inalcanzable si exit funciona
+
+got_lf:
+    jnz r28, swallow_lf     # LF que sigue a un CR: es el mismo Enter
+    j line_done
+swallow_lf:
+    addi r28, r0, 0
+    j read_loop
+got_cr:
+    addi r28, r0, 1         # si viene un LF detras, ignorarlo
+    j line_done
+
+line_done:
+    jal r31, relay_2_print_nl
+    jal r31, execute_command
+    addi r21, r0, 0         # linea consumida
+    jal r31, relay_2_print_prompt
+    j read_loop
+
+# ---------------------------------------------------------------------------
+# execute_command: despacha el comando del buffer (r20, len r21).
+# Guarda r31 en r29 porque llama a rutinas hoja con jal.
+# Comandos: help / ? | version / ver | info | ticks | uptime |
+#           echo [TEXT] | clear | halt | exit / quit
+# ---------------------------------------------------------------------------
+execute_command:
+    mv r29, r31             # guardar RA (nivel anidado)
+    jz r21, relay_2_exec_done  # linea vacia: solo reprompt
+    addi r23, r23, 1        # contar comando
+    # match exacto 'help'
+    addi r14, r21, -4
+    jnz r14, try_help_q
+    load8 r14, 0(r20)
+    addi r15, r0, 104        # 'h'
+    xor r14, r14, r15
+    jnz r14, try_help_q
+    load8 r14, 1(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_help_q
+    load8 r14, 2(r20)
+    addi r15, r0, 108        # 'l'
+    xor r14, r14, r15
+    jnz r14, try_help_q
+    load8 r14, 3(r20)
+    addi r15, r0, 112        # 'p'
+    xor r14, r14, r15
+    jnz r14, try_help_q
+    j relay_2_do_help
+try_help_q:
+    # match exacto '?'
+    addi r14, r21, -1
+    jnz r14, try_version
+    load8 r14, 0(r20)
+    addi r15, r0, 63        # '?'
+    xor r14, r14, r15
+    jnz r14, try_version
+    j relay_2_do_help
+    j relay_island_1_end  # isla de trampolines (rango imm9)
+relay_1_msg_banner:
+    j relay_2_msg_banner
+relay_1_print_prompt:
+    j relay_2_print_prompt
+relay_island_1_end:
+try_version:
+    # match exacto 'version'
+    addi r14, r21, -7
+    jnz r14, try_ver
+    load8 r14, 0(r20)
+    addi r15, r0, 118        # 'v'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    load8 r14, 1(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    load8 r14, 2(r20)
+    addi r15, r0, 114        # 'r'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    load8 r14, 3(r20)
+    addi r15, r0, 115        # 's'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    load8 r14, 4(r20)
+    addi r15, r0, 105        # 'i'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    load8 r14, 5(r20)
+    addi r15, r0, 111        # 'o'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    load8 r14, 6(r20)
+    addi r15, r0, 110        # 'n'
+    xor r14, r14, r15
+    jnz r14, try_ver
+    j relay_3_do_version
+try_ver:
+    # match exacto 'ver'
+    addi r14, r21, -3
+    jnz r14, try_info
+    load8 r14, 0(r20)
+    addi r15, r0, 118        # 'v'
+    xor r14, r14, r15
+    jnz r14, try_info
+    load8 r14, 1(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_info
+    load8 r14, 2(r20)
+    addi r15, r0, 114        # 'r'
+    xor r14, r14, r15
+    jnz r14, try_info
+    j do_version
+try_info:
+    # match exacto 'info'
+    addi r14, r21, -4
+    jnz r14, try_ticks
+    load8 r14, 0(r20)
+    addi r15, r0, 105        # 'i'
+    xor r14, r14, r15
+    jnz r14, try_ticks
+    load8 r14, 1(r20)
+    addi r15, r0, 110        # 'n'
+    xor r14, r14, r15
+    jnz r14, try_ticks
+    load8 r14, 2(r20)
+    addi r15, r0, 102        # 'f'
+    xor r14, r14, r15
+    jnz r14, try_ticks
+    load8 r14, 3(r20)
+    addi r15, r0, 111        # 'o'
+    xor r14, r14, r15
+    jnz r14, try_ticks
+    j do_info
+try_ticks:
+    # match exacto 'ticks'
+    addi r14, r21, -5
+    jnz r14, try_uptime
+    load8 r14, 0(r20)
+    addi r15, r0, 116        # 't'
+    xor r14, r14, r15
+    jnz r14, try_uptime
+    load8 r14, 1(r20)
+    addi r15, r0, 105        # 'i'
+    xor r14, r14, r15
+    jnz r14, try_uptime
+    load8 r14, 2(r20)
+    addi r15, r0, 99        # 'c'
+    xor r14, r14, r15
+    jnz r14, try_uptime
+    load8 r14, 3(r20)
+    addi r15, r0, 107        # 'k'
+    xor r14, r14, r15
+    jnz r14, try_uptime
+    load8 r14, 4(r20)
+    addi r15, r0, 115        # 's'
+    xor r14, r14, r15
+    jnz r14, try_uptime
+    j do_ticks
+try_uptime:
+    # match exacto 'uptime'
+    addi r14, r21, -6
+    jnz r14, try_echo
+    load8 r14, 0(r20)
+    addi r15, r0, 117        # 'u'
+    xor r14, r14, r15
+    jnz r14, try_echo
+    load8 r14, 1(r20)
+    addi r15, r0, 112        # 'p'
+    xor r14, r14, r15
+    jnz r14, try_echo
+    load8 r14, 2(r20)
+    addi r15, r0, 116        # 't'
+    xor r14, r14, r15
+    jnz r14, try_echo
+    load8 r14, 3(r20)
+    addi r15, r0, 105        # 'i'
+    xor r14, r14, r15
+    jnz r14, try_echo
+    load8 r14, 4(r20)
+    addi r15, r0, 109        # 'm'
+    xor r14, r14, r15
+    jnz r14, try_echo
+    j relay_island_2_end  # isla de trampolines (rango imm9)
+relay_2_print_nl:
+    j relay_3_print_nl
+relay_2_print_prompt:
+    j relay_3_print_prompt
+relay_2_msg_bye:
+    j relay_3_msg_bye
+relay_2_exec_done:
+    j exec_done
+relay_2_do_help:
+    j do_help
+relay_2_msg_banner:
+    j relay_3_msg_banner
+relay_island_2_end:
+    load8 r14, 5(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_echo
+    j do_uptime
+try_echo:
+    # echo con argumento: "echo " + texto (len >= 5)
+    addi r15, r0, 5
+    slt r14, r21, r15       # r14 = (len < 5)
+    jnz r14, try_echo_bare
+    load8 r14, 0(r20)
+    addi r15, r0, 101       # 'e'
+    xor r14, r14, r15
+    jnz r14, try_echo_bare
+    load8 r14, 1(r20)
+    addi r15, r0, 99        # 'c'
+    xor r14, r14, r15
+    jnz r14, try_echo_bare
+    load8 r14, 2(r20)
+    addi r15, r0, 104       # 'h'
+    xor r14, r14, r15
+    jnz r14, try_echo_bare
+    load8 r14, 3(r20)
+    addi r15, r0, 111       # 'o'
+    xor r14, r14, r15
+    jnz r14, try_echo_bare
+    load8 r14, 4(r20)
+    addi r15, r0, 32        # ' '
+    xor r14, r14, r15
+    jnz r14, try_echo_bare
+    j do_echo_text
+try_echo_bare:
+    # match exacto 'echo'
+    addi r14, r21, -4
+    jnz r14, try_clear
+    load8 r14, 0(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_clear
+    load8 r14, 1(r20)
+    addi r15, r0, 99        # 'c'
+    xor r14, r14, r15
+    jnz r14, try_clear
+    load8 r14, 2(r20)
+    addi r15, r0, 104        # 'h'
+    xor r14, r14, r15
+    jnz r14, try_clear
+    load8 r14, 3(r20)
+    addi r15, r0, 111        # 'o'
+    xor r14, r14, r15
+    jnz r14, try_clear
+    j do_echo_empty
+try_clear:
+    # match exacto 'clear'
+    addi r14, r21, -5
+    jnz r14, try_halt
+    load8 r14, 0(r20)
+    addi r15, r0, 99        # 'c'
+    xor r14, r14, r15
+    jnz r14, try_halt
+    load8 r14, 1(r20)
+    addi r15, r0, 108        # 'l'
+    xor r14, r14, r15
+    jnz r14, try_halt
+    load8 r14, 2(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_halt
+    load8 r14, 3(r20)
+    addi r15, r0, 97        # 'a'
+    xor r14, r14, r15
+    jnz r14, try_halt
+    load8 r14, 4(r20)
+    addi r15, r0, 114        # 'r'
+    xor r14, r14, r15
+    jnz r14, try_halt
+    j do_clear
+try_halt:
+    # match exacto 'halt'
+    addi r14, r21, -4
+    jnz r14, try_exit
+    load8 r14, 0(r20)
+    addi r15, r0, 104        # 'h'
+    xor r14, r14, r15
+    jnz r14, try_exit
+    load8 r14, 1(r20)
+    addi r15, r0, 97        # 'a'
+    xor r14, r14, r15
+    jnz r14, try_exit
+    load8 r14, 2(r20)
+    addi r15, r0, 108        # 'l'
+    xor r14, r14, r15
+    jnz r14, try_exit
+    load8 r14, 3(r20)
+    addi r15, r0, 116        # 't'
+    xor r14, r14, r15
+    jnz r14, try_exit
+    j do_halt
+try_exit:
+    # match exacto 'exit'
+    addi r14, r21, -4
+    jnz r14, try_quit
+    load8 r14, 0(r20)
+    addi r15, r0, 101        # 'e'
+    xor r14, r14, r15
+    jnz r14, try_quit
+    load8 r14, 1(r20)
+    addi r15, r0, 120        # 'x'
+    xor r14, r14, r15
+    jnz r14, try_quit
+    load8 r14, 2(r20)
+    addi r15, r0, 105        # 'i'
+    xor r14, r14, r15
+    jnz r14, try_quit
+    load8 r14, 3(r20)
+    addi r15, r0, 116        # 't'
+    xor r14, r14, r15
+    jnz r14, try_quit
+    j do_exit
+try_quit:
+    # match exacto 'quit'
+    addi r14, r21, -4
+    j relay_island_3_end  # isla de trampolines (rango imm9)
+relay_3_print_nl:
+    j print_nl
+relay_3_print_prompt:
+    j print_prompt
+relay_3_msg_bye:
+    j relay_4_msg_bye
+relay_3_msg_banner:
+    j msg_banner
+relay_3_do_version:
+    j do_version
+relay_island_3_end:
+    jnz r14, try_unknown
+    load8 r14, 0(r20)
+    addi r15, r0, 113        # 'q'
+    xor r14, r14, r15
+    jnz r14, try_unknown
+    load8 r14, 1(r20)
+    addi r15, r0, 117        # 'u'
+    xor r14, r14, r15
+    jnz r14, try_unknown
+    load8 r14, 2(r20)
+    addi r15, r0, 105        # 'i'
+    xor r14, r14, r15
+    jnz r14, try_unknown
+    load8 r14, 3(r20)
+    addi r15, r0, 116        # 't'
+    xor r14, r14, r15
+    jnz r14, try_unknown
+    j do_exit
+try_unknown:
+    # sin coincidencia: eco del comando y pista
+    jal r31, relay_4_msg_unknown_prefix
+    addi r13, r0, 0         # imprimir buffer desde 0
+    jal r31, print_buffer_from
+    jal r31, relay_4_msg_unknown_suffix
+    j exec_done
+
+do_help:
+    jal r31, relay_4_msg_help
+    j exec_done
+
+do_version:
+    jal r31, relay_5_msg_version
+    j exec_done
+
+do_info:
+    jal r31, relay_5_msg_info_boot  # "info:\n  boot ticks: "
+    mv r13, r22
+    jal r31, print_u64
+    jal r31, print_nl
+    jal r31, relay_5_msg_info_now  # "  now ticks:  "
+    ecall 4                 # ticks -> r10
+    mv r13, r10
+    jal r31, print_u64
+    jal r31, print_nl
+    jal r31, relay_5_msg_info_cmds  # "  commands:   "
+    mv r13, r23
+    jal r31, print_u64
+    jal r31, print_nl
+    jal r31, relay_5_msg_info_mem  # "  line buffer: 64 bytes @ 32768\n"
+    j exec_done
+
+do_ticks:
+    jal r31, relay_5_msg_ticks  # "ticks: "
+    ecall 4
+    mv r13, r10
+    jal r31, print_u64
+    jal r31, print_nl
+    j exec_done
+
+do_uptime:
+    jal r31, relay_5_msg_uptime  # "uptime ticks: "
+    ecall 4
+    sub r13, r10, r22       # ahora - boot
+    jal r31, print_u64
+    jal r31, print_nl
+    j exec_done
+
+do_echo_text:
+    addi r13, r0, 5         # imprimir buffer desde el indice 5
+    jal r31, print_buffer_from
+    jal r31, print_nl
+    j exec_done
+
+do_echo_empty:
+    jal r31, print_nl
+    j exec_done
+
+do_clear:
+    addi r11, r0, 27        # ESC [ 2 J  (limpiar pantalla ANSI)
+    ecall 1
+    addi r11, r0, 91        # '['
+    ecall 1
+    addi r11, r0, 50        # '2'
+    ecall 1
+    addi r11, r0, 74        # 'J'
+    ecall 1
+    addi r11, r0, 27        # ESC [ H  (cursor a inicio)
+    ecall 1
+    addi r11, r0, 91        # '['
+    ecall 1
+    addi r11, r0, 72        # 'H'
+    ecall 1
+    j exec_done
+
+do_halt:
+    jal r31, relay_5_msg_halting
+    halt                    # opcode HALT: para la VM sin codigo de salida
+
+do_exit:
+    jal r31, relay_5_msg_bye
+    addi r11, r0, 0         # codigo de salida 0
+    ecall 3                 # exit
+    halt                    # inalcanzable si exit funciona
+
+exec_done:
+    mv r31, r29             # restaurar RA
+    ret
+
+# ---------------------------------------------------------------------------
+# print_buffer_from: imprime buffer[r13..r21] con putc. Rutina hoja.
+# Pisa r10, r11, r14-r16. Preserva r20-r23.
+# ---------------------------------------------------------------------------
+print_buffer_from:
+    mv r14, r13             # indice i
+print_buffer_loop:
+    slt r15, r14, r21       # r15 = (i < len)
+    jz r15, print_buffer_done
+    add r16, r20, r14       # &buffer[i]
+    load8 r11, 0(r16)
+    ecall 1                 # putc
+    addi r14, r14, 1
+    j print_buffer_loop
+print_buffer_done:
+    ret
+
+# ---------------------------------------------------------------------------
+# print_u64: imprime r13 en decimal sin signo (sin salto de linea).
+# Extrae digitos dividiendo por 10 a 0x8100 y los imprime al reves.
+# Rutina hoja. Pisa r10, r11, r13-r18. Preserva r20-r23.
+# ---------------------------------------------------------------------------
+print_u64:
+    jnz r13, print_u64_digits
+    addi r11, r0, 48        # '0'
+    ecall 1
+    ret
+print_u64_digits:
+    li r14, 33024           # 0x8100: buffer de digitos
+    addi r15, r0, 0         # cantidad de digitos
+print_u64_extract:
+    jz r13, print_u64_emit
+    addi r17, r0, 10
+    divu r16, r13, r17      # cociente = n / 10
+    mul r18, r16, r17       # cociente * 10
+    sub r18, r13, r18       # resto = n - cociente*10
+    addi r18, r18, 48       # resto + '0'
+    store8 r18, 0(r14)      # guardar digito (orden inverso)
+    addi r14, r14, 1
+    addi r15, r15, 1
+    mv r13, r16             # n = cociente
+    j print_u64_extract
+print_u64_emit:
+    jz r15, print_u64_done
+    j relay_island_4_end  # isla de trampolines (rango imm9)
+relay_4_msg_unknown_prefix:
+    j relay_5_msg_unknown_prefix
+relay_4_msg_unknown_suffix:
+    j relay_5_msg_unknown_suffix
+relay_4_msg_help:
+    j relay_5_msg_help
+relay_4_msg_bye:
+    j relay_5_msg_bye
+relay_island_4_end:
+    addi r14, r14, -1       # ultimo digito guardado = primero impreso
+    load8 r11, 0(r14)
+    ecall 1                 # putc
+    addi r15, r15, -1
+    j print_u64_emit
+print_u64_done:
+    ret
+
+# ---------------------------------------------------------------------------
+# print_nl / print_prompt y mensajes (rutinas hoja, solo putc).
+# ---------------------------------------------------------------------------
+print_nl:
+    addi r11, r0, 10        # '\n'
+    ecall 1
+    ret
+
+# print_prompt: 'aegis> '
+print_prompt:
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 103        # 'g'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 62        # '>'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_banner: "\nAEGIS-OS guest 0.1 (AEGIS-V64)\ninit: uart ok, timer ok, buffer @32768\ntype 'help' for commands, 'exit' to quit\n\n"
+msg_banner:
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 65        # 'A'
+    ecall 1                 # putc
+    addi r11, r0, 69        # 'E'
+    ecall 1                 # putc
+    addi r11, r0, 71        # 'G'
+    ecall 1                 # putc
+    addi r11, r0, 73        # 'I'
+    ecall 1                 # putc
+    addi r11, r0, 83        # 'S'
+    ecall 1                 # putc
+    addi r11, r0, 45        # '-'
+    ecall 1                 # putc
+    addi r11, r0, 79        # 'O'
+    ecall 1                 # putc
+    addi r11, r0, 83        # 'S'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 103        # 'g'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 48        # '0'
+    ecall 1                 # putc
+    addi r11, r0, 46        # '.'
+    ecall 1                 # putc
+    addi r11, r0, 49        # '1'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 40        # '('
+    ecall 1                 # putc
+    addi r11, r0, 65        # 'A'
+    ecall 1                 # putc
+    addi r11, r0, 69        # 'E'
+    ecall 1                 # putc
+    addi r11, r0, 71        # 'G'
+    ecall 1                 # putc
+    addi r11, r0, 73        # 'I'
+    ecall 1                 # putc
+    addi r11, r0, 83        # 'S'
+    ecall 1                 # putc
+    addi r11, r0, 45        # '-'
+    ecall 1                 # putc
+    addi r11, r0, 86        # 'V'
+    ecall 1                 # putc
+    addi r11, r0, 54        # '6'
+    ecall 1                 # putc
+    addi r11, r0, 52        # '4'
+    ecall 1                 # putc
+    addi r11, r0, 41        # ')'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    j relay_island_5_end  # isla de trampolines (rango imm9)
+relay_5_msg_version:
+    j relay_6_msg_version
+relay_5_msg_info_boot:
+    j relay_6_msg_info_boot
+relay_5_msg_info_now:
+    j relay_6_msg_info_now
+relay_5_msg_info_cmds:
+    j relay_6_msg_info_cmds
+relay_5_msg_info_mem:
+    j relay_6_msg_info_mem
+relay_5_msg_ticks:
+    j relay_6_msg_ticks
+relay_5_msg_uptime:
+    j relay_6_msg_uptime
+relay_5_msg_halting:
+    j relay_6_msg_halting
+relay_5_msg_bye:
+    j relay_6_msg_bye
+relay_5_msg_unknown_prefix:
+    j relay_6_msg_unknown_prefix
+relay_5_msg_unknown_suffix:
+    j relay_6_msg_unknown_suffix
+relay_5_msg_help:
+    j msg_help
+relay_island_5_end:
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 44        # ','
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 44        # ','
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 98        # 'b'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 64        # '@'
+    ecall 1                 # putc
+    addi r11, r0, 51        # '3'
+    ecall 1                 # putc
+    addi r11, r0, 50        # '2'
+    ecall 1                 # putc
+    addi r11, r0, 55        # '7'
+    ecall 1                 # putc
+    addi r11, r0, 54        # '6'
+    ecall 1                 # putc
+    addi r11, r0, 56        # '8'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 121        # 'y'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 39        # '\''
+    ecall 1                 # putc
+    addi r11, r0, 104        # 'h'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 39        # '\''
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 100        # 'd'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 44        # ','
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 39        # '\''
+    ecall 1                 # putc
+    j relay_island_6_end  # isla de trampolines (rango imm9)
+relay_6_msg_version:
+    j relay_7_msg_version
+relay_6_msg_info_boot:
+    j relay_7_msg_info_boot
+relay_6_msg_info_now:
+    j relay_7_msg_info_now
+relay_6_msg_info_cmds:
+    j relay_7_msg_info_cmds
+relay_6_msg_info_mem:
+    j relay_7_msg_info_mem
+relay_6_msg_ticks:
+    j relay_7_msg_ticks
+relay_6_msg_uptime:
+    j relay_7_msg_uptime
+relay_6_msg_halting:
+    j relay_7_msg_halting
+relay_6_msg_bye:
+    j relay_7_msg_bye
+relay_6_msg_unknown_prefix:
+    j relay_7_msg_unknown_prefix
+relay_6_msg_unknown_suffix:
+    j relay_7_msg_unknown_suffix
+relay_island_6_end:
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 120        # 'x'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 39        # '\''
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 113        # 'q'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# msg_help: 'commands:\n  help ? | version ver | info\n  ticks | uptime | echo TEXT\n  clear | halt | exit quit\n  Ctrl-C cancel line, Ctrl-D exit\n'
+msg_help:
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 100        # 'd'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 104        # 'h'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 63        # '?'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 124        # '|'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 118        # 'v'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 118        # 'v'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 124        # '|'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    j relay_island_7_end  # isla de trampolines (rango imm9)
+relay_7_msg_version:
+    j msg_version
+relay_7_msg_info_boot:
+    j relay_8_msg_info_boot
+relay_7_msg_info_now:
+    j relay_8_msg_info_now
+relay_7_msg_info_cmds:
+    j relay_8_msg_info_cmds
+relay_7_msg_info_mem:
+    j relay_8_msg_info_mem
+relay_7_msg_ticks:
+    j relay_8_msg_ticks
+relay_7_msg_uptime:
+    j relay_8_msg_uptime
+relay_7_msg_halting:
+    j relay_8_msg_halting
+relay_7_msg_bye:
+    j relay_8_msg_bye
+relay_7_msg_unknown_prefix:
+    j relay_8_msg_unknown_prefix
+relay_7_msg_unknown_suffix:
+    j relay_8_msg_unknown_suffix
+relay_island_7_end:
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 124        # '|'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 124        # '|'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 104        # 'h'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 84        # 'T'
+    ecall 1                 # putc
+    addi r11, r0, 69        # 'E'
+    ecall 1                 # putc
+    addi r11, r0, 88        # 'X'
+    ecall 1                 # putc
+    addi r11, r0, 84        # 'T'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 124        # '|'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 104        # 'h'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 124        # '|'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 120        # 'x'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 113        # 'q'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    j relay_island_8_end  # isla de trampolines (rango imm9)
+relay_8_msg_info_boot:
+    j msg_info_boot
+relay_8_msg_info_now:
+    j msg_info_now
+relay_8_msg_info_cmds:
+    j relay_9_msg_info_cmds
+relay_8_msg_info_mem:
+    j relay_9_msg_info_mem
+relay_8_msg_ticks:
+    j relay_9_msg_ticks
+relay_8_msg_uptime:
+    j relay_9_msg_uptime
+relay_8_msg_halting:
+    j relay_9_msg_halting
+relay_8_msg_bye:
+    j relay_9_msg_bye
+relay_8_msg_unknown_prefix:
+    j relay_9_msg_unknown_prefix
+relay_8_msg_unknown_suffix:
+    j relay_9_msg_unknown_suffix
+relay_island_8_end:
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 67        # 'C'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 45        # '-'
+    ecall 1                 # putc
+    addi r11, r0, 67        # 'C'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 44        # ','
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 67        # 'C'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 45        # '-'
+    ecall 1                 # putc
+    addi r11, r0, 68        # 'D'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 120        # 'x'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# msg_version: 'aegis-os 0.1 guest, not Linux\n'
+msg_version:
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 103        # 'g'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 45        # '-'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 48        # '0'
+    ecall 1                 # putc
+    addi r11, r0, 46        # '.'
+    ecall 1                 # putc
+    addi r11, r0, 49        # '1'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 103        # 'g'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 44        # ','
+    ecall 1                 # putc
+    j relay_island_9_end  # isla de trampolines (rango imm9)
+relay_9_msg_info_mem:
+    j msg_info_mem
+relay_9_msg_ticks:
+    j msg_ticks
+relay_9_msg_uptime:
+    j relay_10_msg_uptime
+relay_9_msg_halting:
+    j relay_10_msg_halting
+relay_9_msg_bye:
+    j relay_10_msg_bye
+relay_9_msg_unknown_prefix:
+    j relay_10_msg_unknown_prefix
+relay_9_msg_unknown_suffix:
+    j relay_10_msg_unknown_suffix
+relay_9_msg_info_cmds:
+    j msg_info_cmds
+relay_island_9_end:
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 76        # 'L'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 120        # 'x'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# msg_info_boot: 'info:\n  boot ticks:   '
+msg_info_boot:
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 98        # 'b'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_info_now: '  now ticks:    '
+msg_info_now:
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 119        # 'w'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_info_cmds: '  commands run: '
+msg_info_cmds:
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    j relay_island_10_end  # isla de trampolines (rango imm9)
+relay_10_msg_halting:
+    j msg_halting
+relay_10_msg_bye:
+    j msg_bye
+relay_10_msg_unknown_prefix:
+    j msg_unknown_prefix
+relay_10_msg_unknown_suffix:
+    j msg_unknown_suffix
+relay_10_msg_uptime:
+    j msg_uptime
+relay_island_10_end:
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 100        # 'd'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_info_mem: '  line buffer:  64 bytes @ 32768\n'
+msg_info_mem:
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 98        # 'b'
+    ecall 1                 # putc
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 102        # 'f'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 114        # 'r'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 54        # '6'
+    ecall 1                 # putc
+    addi r11, r0, 52        # '4'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 98        # 'b'
+    ecall 1                 # putc
+    addi r11, r0, 121        # 'y'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 64        # '@'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 51        # '3'
+    ecall 1                 # putc
+    addi r11, r0, 50        # '2'
+    ecall 1                 # putc
+    addi r11, r0, 55        # '7'
+    ecall 1                 # putc
+    addi r11, r0, 54        # '6'
+    ecall 1                 # putc
+    addi r11, r0, 56        # '8'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# msg_ticks: 'ticks: '
+msg_ticks:
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_uptime: 'uptime ticks: '
+msg_uptime:
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 115        # 's'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_unknown_prefix: 'unknown command: '
+msg_unknown_prefix:
+    addi r11, r0, 117        # 'u'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 107        # 'k'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 119        # 'w'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 99        # 'c'
+    ecall 1                 # putc
+    addi r11, r0, 111        # 'o'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 109        # 'm'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 100        # 'd'
+    ecall 1                 # putc
+    addi r11, r0, 58        # ':'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    ret
+# msg_unknown_suffix: "\ntype 'help'\n"
+msg_unknown_suffix:
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 121        # 'y'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 32        # ' '
+    ecall 1                 # putc
+    addi r11, r0, 39        # '\''
+    ecall 1                 # putc
+    addi r11, r0, 104        # 'h'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 112        # 'p'
+    ecall 1                 # putc
+    addi r11, r0, 39        # '\''
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# msg_halting: 'halting\n'
+msg_halting:
+    addi r11, r0, 104        # 'h'
+    ecall 1                 # putc
+    addi r11, r0, 97        # 'a'
+    ecall 1                 # putc
+    addi r11, r0, 108        # 'l'
+    ecall 1                 # putc
+    addi r11, r0, 116        # 't'
+    ecall 1                 # putc
+    addi r11, r0, 105        # 'i'
+    ecall 1                 # putc
+    addi r11, r0, 110        # 'n'
+    ecall 1                 # putc
+    addi r11, r0, 103        # 'g'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# msg_bye: 'bye\n'
+msg_bye:
+    addi r11, r0, 98        # 'b'
+    ecall 1                 # putc
+    addi r11, r0, 121        # 'y'
+    ecall 1                 # putc
+    addi r11, r0, 101        # 'e'
+    ecall 1                 # putc
+    addi r11, r0, 10        # '\n'
+    ecall 1                 # putc
+    ret
+# fin de os.aegis: sin datos, todo el programa es codigo verificable

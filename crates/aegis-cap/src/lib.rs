@@ -78,6 +78,16 @@ impl CapabilityTable {
         Self::default()
     }
 
+    /// Create a table pre-sized for `capacity` entries. The runtime
+    /// issues exactly one root capability per VM, so pre-sizing avoids
+    /// the default first-push over-allocation without changing any
+    /// capability semantics.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
     pub fn issue(
         &mut self,
         object: u128,
@@ -138,6 +148,7 @@ impl CapabilityTable {
         self.issue_with_parent(object, rights, start, end, Some(parent.slot))
     }
 
+    #[inline]
     pub fn check(
         &self,
         cap: Capability,
@@ -189,6 +200,7 @@ impl CapabilityTable {
         Ok(())
     }
 
+    #[inline]
     fn resolve(&self, cap: Capability) -> Result<&Entry, CapabilityError> {
         let entry = self
             .entries

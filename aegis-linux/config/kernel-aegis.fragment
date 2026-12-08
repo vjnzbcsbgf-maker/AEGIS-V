@@ -1,0 +1,18 @@
+# Fragmento objetivo sobre linux-virt Alpine (no aplicado a kernel precompilado;
+# requiere compilar kernel propio para surtir efecto). Ver docs/research/01*.
+CONFIG_LOCALVERSION="-aegis"
+# CONFIG_MODULES is not set
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_DEVTMPFS=y
+CONFIG_TMPFS=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_NET=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_EXT4_FS=y
+CONFIG_OVERLAY_FS=y
+# Sin Wi-Fi/GPU/sonido/USB de consumo en la variante virt minima.

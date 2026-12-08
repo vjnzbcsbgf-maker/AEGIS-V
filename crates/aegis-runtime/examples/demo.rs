@@ -6,7 +6,7 @@
 //! 3. Revoking that capability makes the next access trap, in a second,
 //!    isolated VM.
 
-use aegis_isa::{encode, verify, Opcode};
+use aegis_isa::{encode, verify_only, Opcode};
 use aegis_runtime::{RunOutcome, Trap, VmConfig, VmManager};
 
 fn word(opcode: Opcode, rd: u8, rs1: u8, rs2: u8, immediate: i16) -> u32 {
@@ -27,7 +27,7 @@ fn main() {
         word(Opcode::Halt, 0, 0, 0, 0),
     ];
 
-    verify(&program).expect("demo program must pass the bytecode verifier");
+    verify_only(&program).expect("demo program must pass the bytecode verifier");
     println!("verifier: {} instructions accepted", program.len());
 
     let mut manager = VmManager::new(4096);

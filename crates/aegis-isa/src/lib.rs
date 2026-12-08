@@ -75,6 +75,7 @@ pub enum DecodeError {
 /// Decode the prototype 32-bit instruction format.
 ///
 /// Layout: opcode[31:24], rd[23:19], rs1[18:14], rs2[13:9], imm[8:0].
+#[inline]
 pub fn decode(word: InstructionWord) -> Result<DecodedInstruction, DecodeError> {
     let opcode = Opcode::try_from((word >> 24) as u8)?;
     let rd = ((word >> 19) & 0x1f) as u8;
@@ -158,6 +159,37 @@ pub fn verify(words: &[InstructionWord]) -> Result<Vec<DecodedInstruction>, Veri
 
     let mut decoded = Vec::with_capacity(words.len());
     for (index, &word) in words.iter().enumerate() {
+        decoded.push(check_instruction(index, word, words.len())?);
+    }
+
+    Ok(decoded)
+}
+
+/// Verify a program without materialising its decoded instructions.
+///
+/// Runs exactly the same checks, in the same order and with the same
+/// errors, as [`verify`], but allocates nothing. Use this on the launch
+/// path when the caller only needs acceptance/rejection and the
+/// interpreter re-decodes from guest memory; use [`verify`] when the
+/// decoded snapshot itself is needed (for example by the JIT boundary).
+pub fn verify_only(words: &[InstructionWord]) -> Result<(), VerifyError> {
+    if words.is_empty() {
+        return Err(VerifyError::EmptyProgram);
+    }
+    for (index, &word) in words.iter().enumerate() {
+        check_instruction(index, word, words.len())?;
+    }
+    Ok(())
+}
+
+/// Check one instruction word. Shared by [`verify`] and [`verify_only`]
+/// so the two paths can never diverge.
+fn check_instruction(
+    index: usize,
+    word: InstructionWord,
+    program_len: usize,
+) -> Result<DecodedInstruction, VerifyError> {
+    {
         let instruction = decode(word).map_err(|error| VerifyError::Decode { index, error })?;
 
         let unused_fields_zero = match instruction.opcode {
@@ -184,15 +216,13 @@ pub fn verify(words: &[InstructionWord]) -> Result<Vec<DecodedInstruction>, Veri
 
         if matches!(instruction.opcode, Opcode::Jmp | Opcode::Jz | Opcode::Jnz) {
             let target = index as i64 + 1 + i64::from(instruction.immediate);
-            if target < 0 || target >= words.len() as i64 {
+            if target < 0 || target >= program_len as i64 {
                 return Err(VerifyError::BranchTargetOutOfBounds { index, target });
             }
         }
 
-        decoded.push(instruction);
+        Ok(instruction)
     }
-
-    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -335,6 +365,41 @@ mod tests {
                 index: 0,
                 target: 2,
             })
+        );
+    }
+
+    #[test]
+    fn verify_only_matches_verify() {
+        let halt = encode(Opcode::Halt, 0, 0, 0, 0).expect("valid fields");
+        let valid = [
+            encode(Opcode::Addi, 1, 0, 0, 5).expect("valid fields"),
+            encode(Opcode::Jnz, 0, 1, 0, -2).expect("valid fields"),
+            halt,
+        ];
+        assert_eq!(verify_only(&valid), Ok(()));
+        assert!(verify(&valid).is_ok());
+
+        // Same rejection, same error, as the materialising path.
+        assert_eq!(verify_only(&[]), Err(VerifyError::EmptyProgram));
+        assert_eq!(
+            verify_only(&[0x7f00_0000]),
+            Err(VerifyError::Decode {
+                index: 0,
+                error: DecodeError::UnknownOpcode(0x7f),
+            })
+        );
+        let bad_branch = [encode(Opcode::Jmp, 0, 0, 0, 5).expect("valid fields"), halt];
+        assert_eq!(
+            verify_only(&bad_branch),
+            Err(VerifyError::BranchTargetOutOfBounds {
+                index: 0,
+                target: 6,
+            })
+        );
+        let bad_fields = [encode(Opcode::Halt, 0, 0, 0, 1).expect("valid fields")];
+        assert_eq!(
+            verify_only(&bad_fields),
+            Err(VerifyError::UnusedFieldsNonZero { index: 0 })
         );
     }
 }

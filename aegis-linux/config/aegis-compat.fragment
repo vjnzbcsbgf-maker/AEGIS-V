@@ -1,0 +1,39 @@
+# AEGIS-LINUX compat — delta SOBRE aegis-micro-common (q35 / virt-pci / bare metal texto)
+# Uso: common + arch + este fragmento. Recupera PCI/ACPI/EFI y los drivers
+# de arranque en =y (sigue SIN modulos: todo lo de aqui entra en vmlinuz).
+# Precio: kernel mas grande y mas initcalls; es el perfil usable, no el de piso.
+CONFIG_PCI=y
+CONFIG_ACPI=y
+CONFIG_EFI=y
+CONFIG_EFI_STUB=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VT=y
+CONFIG_INPUT=y
+CONFIG_KEYBOARD_ATKBD=y
+CONFIG_SERIO_I8042=y
+CONFIG_DRM=y
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+# Almacenamiento y fs de disco real
+CONFIG_BLK_DEV_NVME=y
+CONFIG_ATA=y
+CONFIG_SATA_AHCI=y
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_EXT4_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+# USB solo teclado/almacenamiento
+CONFIG_USB_SUPPORT=y
+CONFIG_USB=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_EHCI_HCD=y
+CONFIG_USB_STORAGE=y
+CONFIG_USB_HID=y
+CONFIG_HID_GENERIC=y
+# Red cableada comun en QEMU/placa (sin Wi-Fi: eso es linux-lts + firmware)
+CONFIG_E1000=y
+CONFIG_E1000E=y
+# Para produccion (no piso): reactivar tambien INIT_ON_ALLOC_DEFAULT_ON,
+# CGROUPS/NAMESPACES si habra contenedores, y NO usar mitigations=off.

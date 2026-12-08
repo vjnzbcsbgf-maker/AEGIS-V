@@ -1,0 +1,24 @@
+[package]
+name = "aegis-init"
+version = "0.1.0"
+edition = "2021"
+description = "AEGIS-OS PID 1: mounts proc/sys/dev, sets hostname, supervises /bin/aegis-shell, reaps zombies, clean poweroff. Zero external dependencies (direct libc FFI)."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "aegis-init"
+path = "src/main.rs"
+
+# Size-optimised static-musl init: LTO + strip + opt-level z.
+# panic = "abort": safe here because PID 1 must never unwind out of main
+# anyway (exiting PID 1 = kernel panic); abort drops unwinding tables and
+# the code below avoids unwrap/expect on runtime paths, handling every
+# syscall error explicitly instead of panicking.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+debug = false
+incremental = false

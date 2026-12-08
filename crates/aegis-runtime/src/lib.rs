@@ -154,9 +154,8 @@ impl MicroVm {
         if byte_len > self.memory.len() {
             return Err(VmError::ProgramTooLarge);
         }
-        for (index, word) in words.iter().enumerate() {
-            let start = index * 4;
-            self.memory[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        for (destination, word) in self.memory[..byte_len].chunks_exact_mut(4).zip(words) {
+            destination.copy_from_slice(&word.to_le_bytes());
         }
         self.pc = 0;
         self.halted = false;
@@ -363,7 +362,7 @@ impl VmManager {
             .next_id
             .checked_add(1)
             .expect("VM identifier space exhausted");
-        let mut capabilities = CapabilityTable::new();
+        let mut capabilities = CapabilityTable::with_capacity(1);
         let memory_end = u64::try_from(config.memory_bytes).expect("guest memory size fits in u64");
         let memory_capability = capabilities
             .issue(

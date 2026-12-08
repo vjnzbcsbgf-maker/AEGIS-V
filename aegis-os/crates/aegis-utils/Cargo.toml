@@ -1,0 +1,20 @@
+[package]
+name = "aegis-utils"
+version = "0.1.0"
+edition = "2021"
+description = "AEGIS-OS core utilities: a single multicall binary, std-only, no dependencies"
+license = "MIT OR Apache-2.0"
+
+# Deliberately empty: everything is built on std plus a handful of raw
+# Linux syscalls (statfs/mount/umount/syslog/sethostname) declared as
+# extern "C", so the crate builds for *-unknown-linux-musl with no
+# crates.io access and no vendoring.
+[dependencies]
+
+[profile.release]
+opt-level = "z"      # optimise for size: this binary lives in the rootfs
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

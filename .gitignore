@@ -1,5 +1,19 @@
 /target
+**/target/
 **/*.rs.bk
 .DS_Store
 .vscode/
 .idea/
+# Artefactos binarios y de build: se construyen con los scripts
+**/artifacts/
+**/downloads/
+**/logs/
+**/staging/
+**/rootfs-*/
+*.iso
+*.img
+*.cpio
+*.cpio.gz
+vmlinuz*
+initramfs*
+*.apk
